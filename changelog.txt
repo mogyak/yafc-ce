@@ -28,7 +28,19 @@ Date:
         - Update the cost analysis to price each recipe with its fastest building unlocked at the current milestones, using that building's speed, size, energy and pollution together. If none is unlocked, the slowest building is used. Buildings with -100% speed, like Py farms, use their slowest module if none of their modules is unlocked yet. Pumps, generators, reactors and agricultural towers use their real speed too, and an agricultural tower's size includes its field. Mining still assumes speed 1.
         - Add a search box to the Milestones panel and the Milestone editor, to quickly find milestones in long lists.
         - Hold Ctrl in a recipe tooltip to see how its cost is broken down, including the building and fuel it is priced with, and also Shift to see that breakdown at the current milestones.
+        - Add a page error when a page cannot be solved exactly. YAFC then ignores recipe costs, so all results on that page are unreliable.
         - Update an open tooltip when Ctrl or Shift is pressed or released, such as the object's type name that Ctrl shows, instead of only when the mouse moves to another object.
+        - Add buttons to copy, cut and paste a recipe or nested table, to move or duplicate it within a page, to another page, or to another project.
+        - Add Ctrl+C, Ctrl+X and Ctrl+V to copy, cut and paste the recipe or nested table under the mouse.
+        - Show the wait cursor while cost analysis reruns without a progress window, such as after changing milestones.
+        - Add an optional "Output chest mode" to production sheets. Each desired product goes to an output chest that is either full (it gets its minimum, 0 by default) or requesting, and YAFC searches the combinations of full chests for scenarios that the sheet cannot balance: stalls, in which a desired product gets nothing, and slowdowns, in which the desired products get only a share of their amounts. A banner shows the result, and the sheet can show such a scenario with its unbalanced links. In this mode, fixed building counts are ignored.
+        - Add Global Preferences, a new screen with all the non-project-specific preferences. This can be accessed from both the Welcome Screen and main menu.
+        - Update the Preferences screen to now show *only* project specific settings and rename to Project Preferences.
+        - Update the font selection to now only show .ttf and .otf files.
+        - Click the name of a page on the Summary page to open that page.
+        - Update the solver to add the cost analysis cost of imported goods to the recipes that use them, so a recipe that uses an imported intermediate product no longer looks cheaper than one that makes it. This can change which of the alternative recipes a page uses.
+        - Update the Legacy Summary so a goods column can also be dragged by its icon, not only by its amount.
+        - Update the Legacy Summary so the Other column can be made much wider, like the Ingredients column of a production sheet.
     Fixes:
         - Support prototype-stage JSON and string exports in mods. YAFC suppresses script-output file writes while continuing to load the mod.
         - Cost analysis: mining recipes in Factorio 2.0 were always penalized as if the resource was extremely rare. Mined resources are now considerably cheaper.
@@ -48,12 +60,32 @@ Date:
         - Never Enough Items: recipes that cost analysis uses are no longer sometimes listed below recipes it does not use.
         - Cost analysis: the cost of a recipe whose buildings burn a single fuel now includes that fuel, so its cost and waste are no longer too low.
         - Factorio 2.1: run each file loaded with require() only once for the whole data stage, like Factorio does. This fixes loading PyBlock. Pyanodon mods now need pypostprocessing 3.1.8 or newer.
+        - Undoing the removal of a nested recipe also restores the links of its parent tables that were removed because nothing else used them.
+        - Cost analysis: buildings with a choice of item fuels, like the Py bhoddos culture with its fuel rods, now pay for their cheapest fuel when it costs more than the flat energy price, instead of always paying the flat price.
+        - Cost analysis: when the solver fails and is retried, the retries keep the relaxed precision settings, so they no longer fail straight away.
+        - Fix keyboard shortcuts doing nothing after closing a file dialog while one of its text boxes was active, until the next click.
+        - Rows no longer jump when the content above them changes height.
+        - Fix YAFC sometimes staying open after closing the main window, when another window such as a file dialog was still open.
+        - Saving no longer crashes after the mouse wheel changed a negative amount, such as a desired ingredient.
+        - Some pages that can be solved exactly showed the error that they cannot, and ignored recipe costs, because the solver failed numerically. The solver now retries such a page without its presolve.
+        - The main window no longer sometimes redraws continuously while idle, which used CPU even when it was minimized.
+        - Fix the UI lagging behind the mouse on large pages, such as a Summary page with many pages and goods.
+        - Tooltips on a production sheet no longer sometimes show an element one line lower than the one under the mouse. The page header now ends before the scrollbar, like the page.
+        - A tooltip no longer appears for an element covered by a dropdown, and disappears when the dropdown with its element closes after a click.
+        - Legacy Summary: clicking the filtered column again shows all rows again, instead of only removing the highlight.
     Internal changes:
         - Enable diagnostic "CA1061 Do not hide base class methods" as error
         - Enable diagnostic "IDE0052 Remove unread private members" as warning
         - Check IDE0052 in the CI format step, so unread private members fail the build check.
-        - Ignore .vscode/launch.json, as launch configurations contain personal paths and settings.
+        - Enable diagnostic "IDE0005 Remove unnecessary using directives" as warning, check it in the CI format step and remove the unused usings.
+        - Ignore the whole .vscode folder, so everyone can keep their own VS Code settings.
         - Document the distinction between project settings and preferences.
+        - Detect deserialization for every loaded object, so loading a recipe row on its own no longer changes its fixed building count.
+        - Look up the root table of nested production tables instead of storing it, so it cannot become outdated.
+        - Split ProductionTable.Solve into building a SolverModel (a description of the linear program), solving it, and applying the solution to the model. The solutions are unchanged.
+        - Update the production table solver to apply its solution to the model on the foreground thread in every case, not only when it looked for the reason that a sheet has no solution.
+        - LoadYafcLocale no longer uses exceptions to check if the locale exists, simplifying debugging.
+        - Language Selection code is now refactored into a separate class.
 ----------------------------------------------------------------------------------------------------------------------
 Version: 2.21.0
 Date: 25 October 2026

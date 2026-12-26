@@ -2,6 +2,7 @@
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Diagnostics.CodeAnalysis;
+using System.IO;
 using System.Linq;
 using Yafc.Core;
 using Yafc.I18n;
@@ -635,6 +636,35 @@ public sealed class RecipeRow : ModelObject<ProductionTable>, IGroupedElement<Pr
 
     public void SetOwner(ProductionTable parent) => owner = parent;
 
+    /// <summary>
+    /// Get the table and index where a row must be inserted to be shown directly below this row. If this row has an expanded nested table, that is the
+    /// start of the nested table.
+    /// </summary>
+    public (ProductionTable table, int index) GetPositionBelow()
+        => subgroup is { expanded: true } ? (subgroup, 0) : (owner, owner.recipes.IndexOf(this) + 1);
+
+    /// <summary>
+    /// Create a copy of this row, including its nested table, without the information about what the user already built: the row markers
+    /// (<see cref="tag"/>) and <see cref="builtBuildings"/>.
+    /// </summary>
+    /// <param name="collector">Receives all problems that occurred while copying the row.</param>
+    /// <returns>The copy, which has the same owner as this row but is not part of its recipes, or <see langword="null"/> if the row could not be copied.</returns>
+    public RecipeRow? CopyAsUnbuilt(ErrorCollector collector) {
+        using MemoryStream stream = JsonUtils.SaveToJson(this);
+        // Not JsonUtils.Copy, because that notifies the owner, and making a copy does not change the owner.
+        RecipeRow? copy = JsonUtils.LoadFromJson<RecipeRow>(new ReadOnlySpan<byte>(stream.GetBuffer(), 0, (int)stream.Length), owner, collector, false);
+
+        if (copy != null) {
+            foreach (RecipeRow row in copy.subgroup?.GetAllRecipes().Prepend(copy) ?? [copy]) {
+                // The copy is not visible to the user (yet), so these changes don't need an undo record.
+                row.tag = 0;
+                row.builtBuildings = null;
+            }
+        }
+
+        return copy;
+    }
+
     public void RemoveFixedModules() {
         if (modules == null) {
             return;
@@ -900,7 +930,19 @@ public class ProductionLink(ProductionTable group, IObjectWithQuality<Goods> goo
 
     public IObjectWithQuality<Goods> goods { get; } = goods ?? throw new ArgumentNullException(nameof(goods), LSs.LoadErrorLinkedProductDoesNotExist);
     public float amount { get; set; }
+    /// <summary>
+    /// The smallest amount of this desired product in the range analysis mode (see <see cref="ProductionTable.rangeAnalysisEnabled"/>), when its
+    /// output chest is full. <see langword="null"/> means 0. The <see cref="amount"/> is the largest amount. This is ignored when the mode is off,
+    /// but it is kept, so switching the mode on again restores it. Use <see cref="rangeMin"/> to read the value in effect.
+    /// </summary>
+    public float? amountMin { get; set; }
     public LinkAlgorithm algorithm { get; set; }
+
+    /// <summary>
+    /// The smallest amount of this desired product in the range analysis mode: <see cref="amountMin"/>, limited to the range from 0 to
+    /// <see cref="amount"/>. Desired ingredients (negative amounts) have no range, so this is their <see cref="amount"/>.
+    /// </summary>
+    public float rangeMin => amount <= 0 ? amount : Math.Clamp(amountMin ?? 0, 0, amount);
     public UnitOfMeasure flowUnitOfMeasure => goods.target.flowUnitOfMeasure;
 
     // computed variables

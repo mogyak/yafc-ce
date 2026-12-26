@@ -68,19 +68,20 @@ public abstract class DropDownPanel(Padding padding, float width) : AttachedPane
         base.SetFocus(source, rect);
     }
 
-    public bool FilterPanel(IPanel? panel) {
-        while (panel != null) {
-            if (panel == contents) {
-                return true;
-            }
-
-            panel = panel.Parent;
-        }
-
-        return false;
-    }
+    public bool FilterPanel(IPanel? panel) => panel?.IsInside(contents) == true;
 
     public void FocusChanged(bool focused) {
+        if (!focused && this.focused && source != null) {
+            // A text box applies its edit when it is built after it lost the keyboard focus. Release the focus of a text box in this dropdown
+            // (a click outside the dropdown usually did that already), and build the contents once more before they are hidden;
+            // otherwise the edit would wait until the dropdown opens again.
+            if (InputSystem.Instance.currentKeyboardFocus is ImGuiTextInputHelper helper && FilterPanel(helper.owner)) {
+                InputSystem.Instance.SetKeyboardFocus(null);
+            }
+
+            _ = contents.CalculateState(width);
+        }
+
         this.focused = focused;
         contents.parent?.Rebuild();
     }
@@ -133,11 +134,12 @@ public abstract class Tooltip : AttachedPanel {
     protected override bool ShouldBuild(ImGui source, Rect sourceRect, ImGui parent, Rect parentRect) {
         var window = source.window;
 
-        if (InputSystem.Instance.mouseOverWindow != window) {
+        if (InputSystem.Instance.mouseOverWindow != window || !parentRect.Contains(parent.mousePosition)) {
             return false;
         }
 
-        return parentRect.Contains(parent.mousePosition);
+        // The target may be covered by another panel, such as a dropdown, or its panel may no longer be drawn, such as a closed dropdown.
+        return InputSystem.Instance.HitTest()?.IsInside(source) == true;
     }
 
     protected override Vector2 CalculatePosition(ImGui gui, Rect targetRect, Vector2 contentSize) {

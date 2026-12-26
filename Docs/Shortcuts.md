@@ -17,6 +17,12 @@ YAFC uses the platform primary modifier for most shortcuts: `Ctrl` on Windows an
 
 * **Primary+N** — Show NEIE (the Never Enough Items Explorer).
 
+## Production table shortcuts
+
+* **Primary+C** — Copy the recipe or nested table under the mouse.
+* **Primary+X** — Cut the recipe or nested table under the mouse.
+* **Primary+V** — Paste a recipe or nested table below the row under the mouse, or at the end of the page if the mouse is not over a row.
+
 ## Tabs shortcuts
 
 * **Primary+T** — New production sheet (new tab).

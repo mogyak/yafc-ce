@@ -1,7 +1,6 @@
 ﻿using System;
 using System.Collections.Generic;
 using System.IO;
-using System.IO.Compression;
 using System.IO.Hashing;
 using System.Linq;
 using System.Text;
@@ -12,7 +11,6 @@ using Serilog;
 using Yafc.Core;
 using Yafc.I18n;
 using Yafc.Model;
-using Yafc.UI;
 
 namespace Yafc.Parser;
 
@@ -127,13 +125,12 @@ public static partial class FactorioDataSource {
     }
 
     public static void LoadYafcLocale(string locale) {
-        try {
+        if (Directory.Exists("Data/locale/" + locale + "/")) { /* Check that a Yafc translation exists for this locale */
             foreach (string localeName in Directory.EnumerateFiles("Data/locale/" + locale + "/")) {
                 using Stream stream = File.Open(localeName, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
                 FactorioLocalization.Parse(stream);
             }
         }
-        catch (DirectoryNotFoundException) { /* No Yafc translation for this locale */ }
     }
 
     /// <summary>

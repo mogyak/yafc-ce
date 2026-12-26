@@ -4,11 +4,14 @@ using System.Linq;
 using System.Reflection;
 using System.Threading.Tasks;
 using Xunit;
+using Yafc.I18n;
 
 namespace Yafc.Model.Tests.Model;
 
 [Collection("LuaDependentTests")]
 public class ProductionTableTests {
+    private const string InfeasibleLinkLua = "Yafc.Model.Tests.Model.ProductionTableTests.InfeasibleLink.lua";
+
     [Fact]
     public void CreateLink_WithSuspendedImmediateScheduler_UpdatesLinkMapAfterMutation() {
         _ = LuaDependentTestHelper.GetProjectForLua("Yafc.Model.Tests.Model.ProductionTableContentTests.lua");
@@ -48,8 +51,39 @@ public class ProductionTableTests {
     }
 
     [Fact]
+    public void UndoRemovingNestedRow_RestoresParentLinkRemovedBySolver() {
+        Project project = LuaDependentTestHelper.GetProjectForLua("Yafc.Model.Tests.Model.ProductionTableContentTests.lua");
+        ProjectPage page = new(project, typeof(ProductionTable));
+        project.pages.Add(page);
+        ProductionTable table = (ProductionTable)page.content;
+        RecipeRow header = new(table);
+        header.subgroup = new ProductionTable(header);
+        table.recipes.Add(header);
+        ProductionTable nested = header.subgroup;
+        nested.AddRecipe(Database.recipes.all.Single(r => r.name == "recipe").With(Quality.Normal), DataUtils.DeterministicComparer);
+        RecipeRow row = Assert.Single(nested.recipes);
+        page.SetActive(); // Only active pages are solved when they change.
+        project.undo.FlushPendingChanges();
+
+        // The undo batch before the removal must include the parent table.
+        Assert.True(table.CreateLink(row.recipe.target.products[0].goods.With(Quality.Normal)));
+        project.undo.FlushPendingChanges();
+        ProductionLink link = Assert.Single(table.links);
+
+        _ = nested.RecordUndo().recipes.Remove(row);
+        project.undo.FlushPendingChanges();
+        Assert.Empty(table.links); // The solver removed the link, because nothing uses it anymore.
+
+        project.undo.PerformUndo();
+
+        Assert.Same(row, Assert.Single(nested.recipes));
+        Assert.Same(link, Assert.Single(table.links));
+        Assert.Same(link, table.linkMap[link.goods]);
+    }
+
+    [Fact]
     public async Task Solve_UsesProjectThreadSwitcher_ForInfeasibleLink() {
-        Project project = LuaDependentTestHelper.GetProjectForLua();
+        Project project = LuaDependentTestHelper.GetProjectForLua(InfeasibleLinkLua);
         CountingModelThreadSwitcher switcher = new();
         project.modelThreadSwitcher = switcher;
 
@@ -94,10 +128,61 @@ public class ProductionTableTests {
         Assert.NotNull(error);
         Assert.Equal(1, switcher.backgroundSwitches);
         // ProductionTable.Solve is called directly here, so ProjectPage.ExternalSolve's
-        // foreground re-entry is not counted. Today Solve switches back to foreground
-        // only inside the infeasibility diagnostics branch exercised by this test.
+        // foreground re-entry is not counted. Solve switches back to foreground once,
+        // after the solver, whether or not the infeasibility diagnostics ran.
         Assert.Equal(1, switcher.foregroundSwitches);
         Assert.Equal([CountingModelThreadSwitcher.SwitchEvent.Background, CountingModelThreadSwitcher.SwitchEvent.Foreground], switcher.events);
+    }
+
+    [Fact]
+    public async Task Solve_ReportsCostsIgnoredBeforeBuiltCount_WhenOverproductionIsRequired() {
+        Project project = LuaDependentTestHelper.GetProjectForLua(InfeasibleLinkLua);
+
+        Goods dummy3 = Database.items.all.Single(g => g.name == "dummy_3");
+        Goods ash = Database.items.all.Single(g => g.name == "ash");
+        CostAnalysis.Instance.cost[dummy3] = 1f;
+        CostAnalysis.Instance.cost[ash] = 1f;
+
+        ProjectPage page = new(project, typeof(ProductionTable));
+        project.pages.Add(page);
+        ProductionTable table = (ProductionTable)page.content;
+        table.AddRecipe(Database.recipes.all.Single(r => r.name == "recipe").With(Quality.Normal), DataUtils.DeterministicComparer);
+        table.AddRecipe(Database.recipes.all.Single(r => r.name == "recipe2").With(Quality.Normal), DataUtils.DeterministicComparer);
+        RecipeRow producer = table.recipes[0];
+        RecipeRow ashConsumer = table.recipes[1];
+
+        // Exporting dummy_3 forces the producer to make more ash than the fixed consumer can use,
+        // so the ash link can only be satisfied with overproduction (slack).
+        Assert.True(table.CreateLink(dummy3.With(Quality.Normal)));
+        Assert.True(table.CreateLink(ash.With(Quality.Normal)));
+        table.links.Single(l => l.goods.target == dummy3).amount = 10f;
+        ashConsumer.fixedBuildings = 0.01f;
+        producer.builtBuildings = 0;
+
+        var error = await table.Solve(page);
+
+        Assert.True(producer.parameters.warningFlags.HasFlag(WarningFlags.OverproductionRequired));
+        Assert.True(producer.parameters.warningFlags.HasFlag(WarningFlags.ExceedsBuiltCount));
+        Assert.Equal(LSs.ProductionTableCostsIgnored.L(), error);
+    }
+
+    [Fact]
+    public void ContainsAnywhere_AfterMovingNestedTableToAnotherPage_SearchesNewPage() {
+        Project project = LuaDependentTestHelper.GetProjectForLua("Yafc.Model.Tests.Model.ProductionTableContentTests.lua");
+        ProductionTable source = (ProductionTable)new ProjectPage(project, typeof(ProductionTable)).content;
+        ProductionTable target = (ProductionTable)new ProjectPage(project, typeof(ProductionTable)).content;
+        RecipeRow header = new(source);
+        header.subgroup = new ProductionTable(header);
+        source.recipes.Add(header);
+        Recipe recipe = Database.recipes.all.Single(r => r.name == "recipe");
+        target.AddRecipe(recipe.With(Quality.Normal), DataUtils.DeterministicComparer);
+        Assert.False(header.subgroup.ContainsAnywhere(recipe));
+
+        source.RecordUndo().recipes.Remove(header);
+        header.SetOwner(target);
+        target.RecordUndo().recipes.Add(header);
+
+        Assert.True(header.subgroup.ContainsAnywhere(recipe));
     }
 
     [Fact]
@@ -157,6 +242,32 @@ public class ProductionTableTests {
 
         Assert.Equal(ErrorSeverity.None, collector.severity);
         Assert.Equal(project.pages.Select(s => s.guid), newProject.pages.Select(p => p.guid));
+    }
+
+    [Fact]
+    public void ProductionTableTest_CanSaveAndLoadWithLink() {
+        Project project = LuaDependentTestHelper.GetProjectForLua("Yafc.Model.Tests.Model.ProductionTableContentTests.lua");
+
+        ProjectPage page = new(project, typeof(ProductionTable));
+        project.pages.Add(page);
+        ProductionTable table = (ProductionTable)page.content;
+        Recipe recipe = Database.recipes.all.Single(r => r.name == "recipe");
+        table.AddRecipe(recipe.With(Quality.Normal), DataUtils.DeterministicComparer);
+        table.links.Add(new ProductionLink(table, recipe.products[0].goods.With(Quality.Normal)) {
+            amount = 2.5f,
+            algorithm = LinkAlgorithm.AllowOverProduction,
+        });
+
+        ErrorCollector collector = new();
+        using MemoryStream stream = new();
+        project.Save(stream);
+        Project newProject = Project.Read(stream.ToArray(), collector);
+
+        Assert.Equal(ErrorSeverity.None, collector.severity);
+        ProductionLink link = Assert.Single(((ProductionTable)newProject.pages.Single().content).links);
+        Assert.Equal(recipe.products[0].goods, link.goods.target);
+        Assert.Equal(2.5f, link.amount);
+        Assert.Equal(LinkAlgorithm.AllowOverProduction, link.algorithm);
     }
 
     [Fact]

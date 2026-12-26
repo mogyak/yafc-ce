@@ -2,7 +2,6 @@
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
-using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using SDL2;
@@ -90,7 +89,15 @@ public static partial class Ui {
             bool hasEvents = (delta <= 0 ? SDL.SDL_PollEvent(out var evt) : SDL.SDL_WaitEventTimeout(out evt, (int)delta)) != 0;
             time = timeWatch.ElapsedMilliseconds;
 
+            // A mouse move builds the gui under the mouse, which on a large page can take longer than the time between two moves. So only the
+            // last of the queued moves is handled, before the next event of another type, which keeps the order of the events.
+            (int x, int y)? pendingMove = null;
+
             while (hasEvents) {
+                if (evt.type != SDL.SDL_EventType.SDL_MOUSEMOTION) {
+                    handlePendingMove();
+                }
+
                 switch (evt.type) {
                     case SDL.SDL_EventType.SDL_QUIT:
                         if (!quit) {
@@ -119,10 +126,10 @@ public static partial class Ui {
                         inputSystem.MouseScroll(y);
                         break;
                     case SDL.SDL_EventType.SDL_MOUSEMOTION:
-                        inputSystem.MouseMove(evt.motion.x, evt.motion.y);
+                        pendingMove = (evt.motion.x, evt.motion.y);
                         break;
                     case SDL.SDL_EventType.SDL_KEYDOWN:
-                        inputSystem.KeyDown(evt.key.keysym);
+                        inputSystem.KeyDown(evt.key.keysym, evt.key.repeat != 0);
                         break;
                     case SDL.SDL_EventType.SDL_KEYUP:
                         inputSystem.KeyUp(evt.key.keysym);
@@ -213,9 +220,25 @@ public static partial class Ui {
                 hasEvents = SDL.SDL_PollEvent(out evt) != 0;
             }
 
+            handlePendingMove();
+
             time = timeWatch.ElapsedMilliseconds;
             RebuildTimedOutWindows();
             inputSystem.Update();
+
+            // The loop may have already taken the next event off the queue, so an exception must not leave the loop and lose that event.
+            void handlePendingMove() {
+                if (pendingMove is (int x, int y)) {
+                    pendingMove = null;
+
+                    try {
+                        inputSystem.MouseMove(x, y);
+                    }
+                    catch (Exception ex) {
+                        ExceptionScreen.ShowException(ex);
+                    }
+                }
+            }
         }
         catch (Exception ex) {
             ExceptionScreen.ShowException(ex);
@@ -298,9 +321,9 @@ public static partial class Ui {
         }
     }
 
-    public static void CloseWindowOfType(Type type) {
+    internal static void CloseWindowOfType(Type type, Window? parent) {
         foreach (var (_, v) in windows) {
-            if (v.GetType() == type) {
+            if (v.GetType() == type && v.parent == parent) {
                 v.Close();
                 break;
             }

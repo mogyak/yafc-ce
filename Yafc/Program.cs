@@ -27,11 +27,11 @@ public static class Program {
 
         ProjectDefinition? cliProject = CommandLineParser.ParseArgs(args);
 
-        if (CommandLineParser.errorOccured || CommandLineParser.helpRequested) {
+        if (CommandLineParser.errorOccurred || CommandLineParser.helpRequested) {
             Console.WriteLine(LSs.YafcWithVersion.L(YafcLib.version.ToString(3)));
             Console.WriteLine();
 
-            if (CommandLineParser.errorOccured) {
+            if (CommandLineParser.errorOccurred) {
                 Console.WriteLine(LSs.CommandLineError.L(CommandLineParser.lastError));
                 Console.WriteLine();
                 Environment.ExitCode = 1;
@@ -57,7 +57,14 @@ public static class Program {
 
         Preferences preferences = Preferences.Instance;
         Ui.SetInterfaceScale(preferences.interfaceScale);
+        SetFont(preferences);
 
+        _ = new WelcomeScreen(cliProject);
+        Ui.MainLoop();
+    }
+
+    // SetFont should only be called on startup, as it requires re-sizing windows and other UI elements!
+    private static void SetFont(Preferences preferences) {
         string? overrideFont = preferences.overrideFont;
         FontFile? overriddenFontFile = null;
 
@@ -73,7 +80,7 @@ public static class Program {
         FontFile? headerFontFile = overriddenFontFile;
         FontFile? regularFontFile = overriddenFontFile;
         string baseFileName = "Roboto";
-        if (WelcomeScreen.languageMapping.TryGetValue(preferences.language, out LanguageInfo? language)) {
+        if (Language.LanguageMapping.TryGetValue(preferences.language, out LanguageInfo? language)) {
             if (RuntimeInformation.IsOSPlatform(OSPlatform.OSX) && preferences.language == "ko" && File.Exists(MacKoreanSystemFont)) {
                 headerFontFile ??= new FontFile(MacKoreanSystemFont, MacKoreanSystemFontLightFace);
                 regularFontFile ??= new FontFile(MacKoreanSystemFont, MacKoreanSystemFontRegularFace);
@@ -89,9 +96,6 @@ public static class Program {
         Font.subheader = new Font(regular, 1.5f);
         Font.productionTableHeader = new Font(regular, 1.23f);
         Font.text = new Font(regular, 1f);
-
-        _ = new WelcomeScreen(cliProject);
-        Ui.MainLoop();
     }
 
     private static void SetWorkingDirectoryForAppBundle(string[] args) {

@@ -90,8 +90,21 @@ public sealed class InputSystem {
         return previousFocus;
     }
 
+    /// <summary>
+    /// Stops sending keys to <paramref name="focus"/>, if it is the default keyboard focus.
+    /// </summary>
+    internal void ClearDefaultKeyboardFocus(IKeyboardFocus? focus) {
+        if (defaultKeyboardFocus == focus) {
+            defaultKeyboardFocus = null;
+        }
+    }
+
     public bool control => IsPrimaryModifier(keyMod);
     public bool shift => (keyMod & SDL.SDL_Keymod.KMOD_SHIFT) != 0;
+    /// <summary>
+    /// Gets whether the current <see cref="IKeyboardFocus.KeyDown"/> call is sent because the user is holding the key.
+    /// </summary>
+    public bool isKeyRepeat { get; private set; }
 
     public static bool IsPrimaryModifier(SDL.SDL_Keymod keyMod) {
         SDL.SDL_Keymod modifier = useCommandAsPrimaryModifier ? SDL.SDL_Keymod.KMOD_GUI : SDL.SDL_Keymod.KMOD_CTRL;
@@ -115,8 +128,9 @@ public sealed class InputSystem {
         }
     }
 
-    internal void KeyDown(SDL.SDL_Keysym key) {
+    internal void KeyDown(SDL.SDL_Keysym key, bool isRepeat) {
         SetKeyMod(key.mod);
+        isKeyRepeat = isRepeat;
 
         if (activeKeyboardFocus == null || !activeKeyboardFocus.KeyDown(key)) {
             _ = (defaultKeyboardFocus?.KeyDown(key));
@@ -153,6 +167,8 @@ public sealed class InputSystem {
         Vector2 newMousePos = new Vector2(Window.DipsToUnits(rawX), Window.DipsToUnits(rawY));
         mouseDelta = newMousePos - mousePosition;
         mousePosition = newMousePos;
+        // The panel under the mouse may have changed since the end of the last batch of events.
+        Update();
 
         if (mouseDownButton != -1 && mouseDownPanel != null) {
             mouseDownPanel.MouseMove(mouseDownButton);

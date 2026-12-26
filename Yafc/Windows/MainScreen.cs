@@ -115,7 +115,9 @@ public partial class MainScreen : WindowMain, IKeyboardFocus, IProgress<(string,
     private void ReRunAnalysis() {
         analysisUpdatePending = false;
         ErrorCollector collector = new ErrorCollector();
-        Analysis.ProcessAnalyses(this, project, collector);
+        using (RenderingUtils.ShowWaitCursor()) {
+            Analysis.ProcessAnalyses(this, project, collector);
+        }
         rootGui.MarkEverythingForRebuild();
         if (collector.severity > ErrorSeverity.None) {
             ErrorListPanel.Show(collector);
@@ -409,6 +411,12 @@ public partial class MainScreen : WindowMain, IKeyboardFocus, IProgress<(string,
             ShowPseudoScreen(new MilestonesPanel());
         }
 
+        if (gui.BuildContextMenuButton(LSs.GlobalPreferences) && gui.CloseDropdown()) {
+            if (!FocusChildWindow<GlobalPreferencesScreen>()) {
+                _ = new GlobalPreferencesScreen(this, false);
+            }
+        }
+
         if (gui.BuildContextMenuButton(LSs.Preferences) && gui.CloseDropdown()) {
             PreferencesScreen.ShowPreviousState();
         }
@@ -459,6 +467,8 @@ public partial class MainScreen : WindowMain, IKeyboardFocus, IProgress<(string,
     private bool showSearchAll;
 
     public override bool preventQuit => true;
+
+    protected override IKeyboardFocus? keyboardFocus => pseudoScreens.Count > 0 ? pseudoScreens[0] : this;
 
     protected override async void Close() {
         if (!saveConfirmationActive && project.unsavedChangesCount > 0 && !await ConfirmUnsavedChanges()) {
@@ -603,6 +613,7 @@ public partial class MainScreen : WindowMain, IKeyboardFocus, IProgress<(string,
     public bool KeyDown(SDL.SDL_Keysym key) {
         bool ctrl = InputSystem.IsPrimaryModifier(key.mod);
         bool shift = (key.mod & SDL.SDL_Keymod.KMOD_SHIFT) != 0;
+        bool alt = (key.mod & SDL.SDL_Keymod.KMOD_ALT) != 0; // Windows reports AltGr as Ctrl+Alt
         if (ctrl) {
             switch (key.scancode) {
                 case SDL.SDL_Scancode.SDL_SCANCODE_S:
@@ -651,8 +662,10 @@ public partial class MainScreen : WindowMain, IKeyboardFocus, IProgress<(string,
                     }
                     break;
                 default:
-                    if (_activePageView?.ControlKey(key.scancode) != true) {
-                        _ = (secondaryPageView?.ControlKey(key.scancode));
+                    if (!shift && !alt) {
+                        // The secondary page only gets the key if the mouse is over it.
+                        ProjectPageView? view = secondaryPageView?.isMouseOver == true ? secondaryPageView : _activePageView;
+                        view?.ControlKey(key.scancode);
                     }
                     break;
             }
@@ -708,9 +721,11 @@ public partial class MainScreen : WindowMain, IKeyboardFocus, IProgress<(string,
 
         ErrorCollector errors = new ErrorCollector();
         try {
-            Project project = Project.ReadFromFile(path, errors, Preferences.Instance.useMostRecentSave);
-            Analysis.ProcessAnalyses(this, project, errors);
-            SetProject(project);
+            using (RenderingUtils.ShowWaitCursor()) {
+                Project project = Project.ReadFromFile(path, errors, Preferences.Instance.useMostRecentSave);
+                Analysis.ProcessAnalyses(this, project, errors);
+                SetProject(project);
+            }
         }
         catch (Exception ex) {
             errors.Exception(ex, LSs.ErrorCriticalLoadingException, ErrorSeverity.Important);

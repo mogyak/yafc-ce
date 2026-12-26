@@ -6,8 +6,6 @@ using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Threading.Tasks;
 using Google.OrTools.LinearSolver;
-using Serilog;
-using Yafc.Core;
 using Yafc.I18n;
 
 namespace Yafc.Model;
@@ -20,8 +18,7 @@ public struct ProductionTableFlow(IObjectWithQuality<Goods> goods, float amount,
 
 [DeserializeWithNonPublicConstructor]
 public sealed partial class ProductionTable : ProjectPageContents, IComparer<ProductionTableFlow>, IElementGroup<RecipeRow> {
-    private static readonly ILogger logger = Logging.GetLogger<ProductionTable>();
-    private readonly ProductionTable rootTable;
+    private ProductionTable rootTable => owner is RecipeRow row ? row.owner.rootTable : this;
     [SkipSerialization] public Dictionary<IObjectWithQuality<Goods>, IProductionLink> linkMap { get; } = [];
     List<RecipeRow> IElementGroup<RecipeRow>.elements => recipes;
     [NoUndo]
@@ -54,25 +51,203 @@ public sealed partial class ProductionTable : ProjectPageContents, IComparer<Pro
     /// </summary>
     public SelectedSurface effectiveSurface => selectedSurface.planet == null && owner is RecipeRow row ? row.owner.effectiveSurface : selectedSurface;
 
-    // For deserialization
-    private ProductionTable(ModelObject owner) : base(owner) {
-        if (owner is RecipeRow row) {
-            rootTable = row.owner.rootTable;
+    /// <summary>
+    /// Gets or sets whether the range analysis mode is on for this sheet. Only the value of the root table is used. In this mode each desired
+    /// product of the root table is an output chest that may be full (its amount is <see cref="ProductionLink.rangeMin"/>) or requesting (its
+    /// <see cref="ProductionLink.amount"/>), fixed building counts are ignored, and <see cref="rangeAnalysis"/> looks for combinations of full
+    /// chests that the sheet cannot balance. It is not saved and not recorded in the undo history.
+    /// </summary>
+    [SkipSerialization]
+    public bool rangeAnalysisEnabled {
+        get;
+        set {
+            if (field != value) {
+                field = value;
+                (owner as ProjectPage)?.SetToRecalculate();
+            }
+        }
+    }
+
+    /// <summary>
+    /// Gets the range analysis of this sheet, or <see langword="null"/> if it has not run since the sheet was loaded. Only the root table has one.
+    /// </summary>
+    [SkipSerialization] public RangeAnalysis? rangeAnalysis { get; private set; }
+
+    /// <summary>
+    /// Gets the chest scenario that the sheet shows instead of the nominal state (all chests requesting), or <see langword="null"/>. Only the root
+    /// table uses it. It is not saved and not recorded in the undo history.
+    /// </summary>
+    [SkipSerialization] public ChestScenario? scenario { get; private set; }
+
+    /// <summary>
+    /// The scenarios that the player viewed, the most recent first. The analysis checks them first, so the player keeps working on scenarios
+    /// they know. Only the root table uses it; it is not saved.
+    /// </summary>
+    [SkipSerialization] public IReadOnlyList<ChestScenario> scenarioHistory => history;
+
+    private readonly List<ChestScenario> history = [];
+
+    /// <summary>
+    /// The base scenario whose imbalances the last solve marked, if it showed the base scenario.
+    /// </summary>
+    private ChestScenario? solvedBase;
+
+    /// <summary>How many viewed scenarios <see cref="scenarioHistory"/> keeps.</summary>
+    private const int ScenarioHistoryLength = 10;
+
+    /// <summary>
+    /// Returns the amount of a link in the state that the sheet shows: in a <see cref="scenario"/>, a full chest has its minimum.
+    /// </summary>
+    public float ShownAmount(IProductionLink link)
+        => link is ProductionLink productionLink && rootTable.scenario?.IsFull(productionLink) == true ? productionLink.rangeMin : link.amount;
+
+    /// <summary>
+    /// Returns <see langword="true"/> if <paramref name="link"/> goes to an output chest: a desired product of this table in the range analysis mode.
+    /// </summary>
+    public bool IsChest(ProductionLink link) => rangeAnalysisEnabled && link.owner == this && link.amount > 0;
+
+    /// <summary>
+    /// Gets the desired products of this table whose chests can be full: their minimum is below their amount.
+    /// </summary>
+    public IEnumerable<ProductionLink> VariableChests() => links.Where(l => IsChest(l) && l.rangeMin < l.amount);
+
+    /// <summary>
+    /// Shows the nominal state (all chests requesting) instead of the <see cref="scenario"/>.
+    /// </summary>
+    public void ShowNominal() => SetScenario(null);
+
+    /// <summary>
+    /// Shows the scenario in which the chest of <paramref name="chest"/> is full if it requests in the shown state, or requests if it is full.
+    /// The other chests stay as they are.
+    /// </summary>
+    public void ShowChestToggled(ProductionLink chest) {
+        HashSet<ProductionLink> full = [.. scenario?.fullChests ?? []];
+
+        if (!full.Remove(chest)) {
+            _ = full.Add(chest);
+        }
+
+        ShowFullChests(full);
+    }
+
+    /// <summary>
+    /// Shows the scenario in which only the chest of <paramref name="chest"/> requests: all other chests are full.
+    /// </summary>
+    public void ShowChestAlone(ProductionLink chest) => ShowFullChests(VariableChests().Where(l => l != chest));
+
+    /// <summary>
+    /// Shows the scenario in which the chests of <paramref name="fullChests"/> are full, or the nominal state if there are none.
+    /// </summary>
+    private void ShowFullChests(IEnumerable<ProductionLink> fullChests) {
+        if (ScenarioWithFullChests(fullChests) is ChestScenario newScenario) {
+            ShowScenario(newScenario);
         }
         else {
+            ShowNominal();
+        }
+    }
+
+    /// <summary>
+    /// Returns a new scenario with the current chest amounts, in which those of <paramref name="fullChests"/> that can be full are full, or
+    /// <see langword="null"/> if none of them can.
+    /// </summary>
+    private ChestScenario? ScenarioWithFullChests(IEnumerable<ProductionLink> fullChests) {
+        HashSet<ProductionLink> variable = [.. VariableChests()];
+        List<ProductionLink> full = [.. fullChests.Where(variable.Contains)];
+
+        return full.Count == 0 ? null : new ChestScenario(full, links.Where(IsChest).Select(l => (l, l.rangeMin, l.amount)), []);
+    }
+
+    /// <summary>
+    /// Returns <paramref name="old"/> after the player edited the chests: the same chests are full, with their new amounts, except those that
+    /// can no longer be full; <see langword="null"/> if none is left. The unbalanced links belong to the old amounts, so they are dropped.
+    /// </summary>
+    private ChestScenario? WithCurrentChests(ChestScenario old) => old.IsStale() ? ScenarioWithFullChests(old.fullChests) : old;
+
+    /// <summary>
+    /// Shows a chest scenario instead of the nominal state, and adds it to the <see cref="scenarioHistory"/>.
+    /// </summary>
+    public void ShowScenario(ChestScenario newScenario) {
+        _ = history.RemoveAll(newScenario.SameState);
+        history.Insert(0, newScenario);
+
+        if (history.Count > ScenarioHistoryLength) {
+            history.RemoveAt(history.Count - 1);
+        }
+
+        SetScenario(newScenario);
+    }
+
+    private void SetScenario(ChestScenario? newScenario) {
+        if (newScenario != scenario) {
+            scenario = newScenario;
+            (owner as ProjectPage)?.SetToRecalculate();
+        }
+    }
+
+    /// <summary>
+    /// Shows a witness of the <see cref="rangeAnalysis"/>, as the link of the banner does, and remembers it as the witness that the player viewed
+    /// (<see cref="RangeAnalysis.viewedWitness"/>). A witness without full chests is the base scenario: the sheet shows the nominal state.
+    /// </summary>
+    public void ShowWitness(ChestScenario witness) {
+        if (witness.fullChests.Count == 0) {
+            ShowNominal();
+        }
+        else {
+            ShowScenario(witness);
+        }
+
+        rangeAnalysis?.viewedWitness = witness;
+    }
+
+    /// <summary>
+    /// Replaces the shown scenario with its evaluation by the <see cref="rangeAnalysis"/>, if the sheet still shows it: with the unbalanced links
+    /// if it is unbalanced, or without them if it is balanced.
+    /// </summary>
+    internal void ApplyScenarioEvaluation(ChestScenario? evaluated) {
+        if (evaluated is { analysed: true } && scenario?.SameState(evaluated) == true) {
+            SetScenario(evaluated);
+        }
+    }
+
+    /// <summary>
+    /// Returns the base scenario as the <see cref="rangeAnalysis"/> describes it, with its imbalances if it is unbalanced, or
+    /// <see langword="null"/> if the analysis does not describe it yet.
+    /// </summary>
+    public ChestScenario? AnalysedBaseScenario() {
+        ChestScenario? witness = rangeAnalysis?.viewedWitness ?? rangeAnalysis?.finishedResult?.witness;
+
+        return rangeAnalysis?.finishedResult?.baseScenario ?? (witness?.fullChests.Count == 0 ? witness : null);
+    }
+
+    /// <summary>
+    /// Solves the sheet again if it shows the base scenario, and the <see cref="rangeAnalysis"/> now describes it with other imbalances than the
+    /// last solve marked.
+    /// </summary>
+    internal void ApplyBaseEvaluation() {
+        ChestScenario? analysed = AnalysedBaseScenario();
+
+        if (scenario == null && !(sameImbalances(analysed?.imbalances, solvedBase?.imbalances)
+            && sameImbalances(analysed?.solveImbalances, solvedBase?.solveImbalances))) {
+
+            (owner as ProjectPage)?.SetToRecalculate();
+        }
+
+        static bool sameImbalances(IReadOnlyList<RangeImbalance>? a, IReadOnlyList<RangeImbalance>? b) => (a ?? []).SequenceEqual(b ?? []);
+    }
+
+    // For deserialization
+    private ProductionTable(ModelObject owner) : base(owner) {
+        if (owner is not RecipeRow) {
             modules = new ModuleFillerParameters(this);
-            rootTable = this;
         }
     }
 
     // For the ProjectPage constructor
-    public ProductionTable(ProjectPage owner) : base(owner) {
-        modules = new ModuleFillerParameters(this);
-        rootTable = this;
-    }
+    public ProductionTable(ProjectPage owner) : base(owner) => modules = new ModuleFillerParameters(this);
 
     // For creating nested tables
-    public ProductionTable(RecipeRow owner) : base(owner) => rootTable = owner.owner.rootTable;
+    public ProductionTable(RecipeRow owner) : base(owner) { }
 
     protected internal override void ThisChanged(bool visualOnly) {
         RebuildLinkMap();
@@ -303,6 +478,29 @@ match:
         recipeRow.AutoApplySingleCategoryModule();
     }
 
+    /// <summary>
+    /// Add the recipe row in a share string to this table. Nothing is added if the string does not contain a row, or if the row would be blank because
+    /// its recipe does not exist in this project.
+    /// </summary>
+    /// <param name="shareString">The text to load, which does not need to be a valid share string.</param>
+    /// <param name="collector">Receives all problems that occurred while loading the row.</param>
+    /// <param name="index">The index to insert the row at, or <see langword="null"/> to add it to the end of this table.</param>
+    /// <returns>The added row, or <see langword="null"/> if nothing was added.</returns>
+    public RecipeRow? PasteRecipeRow(string shareString, ErrorCollector collector, int? index = null) {
+        RecipeRow? row = ShareString.Decode<RecipeRow>(shareString, this, collector);
+
+        if (row is { recipe: null, subgroup: null, description: null, icon: null }) {
+            collector.Error(LSs.ProductionTablePasteRowMissingRecipe, ErrorSeverity.Critical);
+            return null;
+        }
+
+        if (row != null) {
+            this.RecordUndo().recipes.Insert(index ?? recipes.Count, row);
+        }
+
+        return row;
+    }
+
     private static EntityCrafter? GetSelectedFuelCrafter(RecipeOrTechnology recipe, IObjectWithQuality<Goods>? selectedFuel) =>
         selectedFuel?.target.fuelFor.OfType<EntityCrafter>()
             .Where(e => e.recipes.Contains(recipe))
@@ -446,52 +644,77 @@ match:
     }
 
     /// <summary>
-    /// Add/update the variable value for the constraint with the given amount, and store the recipe to the production link.
+    /// Add the coefficient for the recipe (the <paramref name="column"/> of the <paramref name="model"/>) and the link to the <paramref name="model"/>,
+    /// and store the recipe to the production link.
     /// </summary>
+    /// <param name="amount">The production (positive) or consumption (negative) of one run of the recipe.</param>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void AddLinkCoefficient(Constraint cst, Variable var, IProductionLink link, ISolverRow recipe, float amount) {
-        // GetCoefficient will return 0 when the variable is not available in the constraint
-        amount += (float)cst.GetCoefficient(var);
+    private static void AddLinkCoefficient(SolverModel model, IProductionLink link, int column, ISolverRow recipe, float amount) {
         _ = link.capturedRecipes.Add(recipe);
-        cst.SetCoefficient(var, amount);
+        model.AddCoefficient(link.solverIndex, column, amount);
     }
 
-    public override async Task<string?> Solve(ProjectPage page) {
-        using var productionTableSolver = DataUtils.CreateSolver();
-        var objective = productionTableSolver.Objective();
-        objective.SetMinimization();
+    /// <summary>
+    /// Prepares this table, and the tables nested in it, for solving, and creates the <see cref="SolverModel"/> that describes the problem. This updates
+    /// the recipe rows and links with the information that does not depend on the solution, so it must be called on the model thread.
+    /// </summary>
+    internal SolverModel BuildSolverModel() {
         List<ISolverRow> allRecipes = [];
         List<IProductionLink> allLinks = [];
         Setup(allRecipes, allLinks, []);
-        Variable[] vars = new Variable[allRecipes.Count];
-        float[] objCoefficients = new float[allRecipes.Count];
+        SolverModel model = new(allRecipes, allLinks);
+
+        if (!rangeAnalysisEnabled) {
+            scenario = null;
+            history.Clear();
+        }
+        else {
+            // An edit never switches the view: after an edit of the chests, the shown and the viewed scenarios keep their full chests,
+            // with the new amounts.
+            if (scenario != null) {
+                scenario = WithCurrentChests(scenario);
+            }
+
+            List<ChestScenario> viewed = [];
+
+            foreach (ChestScenario old in history) {
+                if (WithCurrentChests(old) is ChestScenario current && !viewed.Exists(current.SameState)) {
+                    viewed.Add(current.SameState(scenario) ? scenario! : current); // null-forgiving: SameState(null) is false.
+                }
+            }
+
+            history.Clear();
+            history.AddRange(viewed);
+        }
 
         for (int i = 0; i < allRecipes.Count; i++) {
             var recipe = allRecipes[i];
-            var variable = productionTableSolver.MakeNumVar(0f, double.PositiveInfinity, recipe.SolverName);
+            model.columnNames[i] = recipe.SolverName;
+            model.columnCosts[i] = recipe.BaseCost;
 
-            if (recipe.fixedBuildings > 0f) {
-                double fixedRps = (double)recipe.fixedBuildings / recipe.parameters.recipeTime;
-                variable.SetBounds(fixedRps, fixedRps);
+            if (recipe.fixedBuildings > 0f && !rangeAnalysisEnabled) {
+                model.fixedRecipesPerSecond[i] = (double)recipe.fixedBuildings / recipe.parameters.recipeTime;
             }
-            vars[i] = variable;
         }
-
-        Constraint[] constraints = new Constraint[allLinks.Count];
 
         for (int i = 0; i < allLinks.Count; i++) {
             var link = allLinks[i];
-            float min = link.algorithm == LinkAlgorithm.AllowOverConsumption ? float.NegativeInfinity : link.amount;
-            float max = link.algorithm == LinkAlgorithm.AllowOverProduction ? float.PositiveInfinity : link.amount;
-            var constraint = productionTableSolver.MakeConstraint(min, max, link.goods.QualityName() + "_recipe");
-            constraints[i] = constraint;
+            // In a scenario, a full chest has its minimum amount. Its link keeps the flags of the nominal amount, so it stays a constraint even
+            // when the minimum is 0, and it is not removed below.
+            float amount = ShownAmount(link);
+            model.rowMin[i] = link.algorithm == LinkAlgorithm.AllowOverConsumption ? double.NegativeInfinity : amount;
+            model.rowMax[i] = link.algorithm == LinkAlgorithm.AllowOverProduction ? double.PositiveInfinity : amount;
+            model.rowNames[i] = link.goods.QualityName() + "_recipe";
             link.solverIndex = i;
             link.flags = link.amount > 0 ? ProductionLink.Flags.HasConsumption : link.amount < 0 ? ProductionLink.Flags.HasProduction : 0;
         }
 
+        foreach (ProductionLink link in links.Where(IsChest)) {
+            model.chests.Add(new SolverModel.Chest(((IProductionLink)link).solverIndex, link.rangeMin, link.amount, link));
+        }
+
         for (int i = 0; i < allRecipes.Count; i++) {
             var recipe = allRecipes[i];
-            var recipeVar = vars[i];
             var links = recipe.links;
 
             foreach (var product in recipe.ProductsForSolver) {
@@ -501,13 +724,7 @@ match:
 
                 if (recipe.FindLink(product.Goods, out var link)) {
                     link.flags |= ProductionLink.Flags.HasProduction;
-                    float added = product.Amount;
-                    AddLinkCoefficient(constraints[link.solverIndex], recipeVar, link, recipe, added);
-                    float cost = product.Goods.target.Cost();
-
-                    if (cost > 0f) {
-                        objCoefficients[i] += added * cost;
-                    }
+                    AddLinkCoefficient(model, link, i, recipe, product.Amount);
                 }
 
                 links.products[product.LinkIndex, product.Goods.quality] = link;
@@ -516,7 +733,7 @@ match:
             foreach (var ingredient in recipe.IngredientsForSolver) {
                 if (recipe.FindLink(ingredient.Goods, out var link)) {
                     link.flags |= ProductionLink.Flags.HasConsumption;
-                    AddLinkCoefficient(constraints[link.solverIndex], recipeVar, link, recipe, -ingredient.Amount);
+                    AddLinkCoefficient(model, link, i, recipe, -ingredient.Amount);
                 }
 
                 links.ingredients[ingredient.LinkIndex] = link as ProductionLink;
@@ -530,7 +747,7 @@ match:
                 if (recipe.FindLink(recipe.fuel, out var link)) {
                     links.fuel = link as ProductionLink;
                     link.flags |= ProductionLink.Flags.HasConsumption;
-                    AddLinkCoefficient(constraints[link.solverIndex], recipeVar, link, recipe, -fuelAmount);
+                    AddLinkCoefficient(model, link, i, recipe, -fuelAmount);
                 }
             }
         }
@@ -545,140 +762,226 @@ match:
                 }
 
                 link.flags |= ProductionLink.Flags.LinkNotMatched;
-                constraints[link.solverIndex].SetBounds(double.NegativeInfinity, double.PositiveInfinity); // remove link constraints
+                // remove link constraints
+                model.rowMin[link.solverIndex] = double.NegativeInfinity;
+                model.rowMax[link.solverIndex] = double.PositiveInfinity;
+            }
+        }
+
+        AddImportCosts(model);
+
+        return model;
+    }
+
+    /// <summary>
+    /// Adds the cost of the goods that the recipes import to the costs of the recipes, so that a recipe that imports intermediate goods does not
+    /// look cheaper than one that makes them. The goods of a link that does not constrain them, or of no link, are imported. A link that allows
+    /// overconsumption imports what its producers do not make, so its producers save that cost.
+    /// A recipe pays only for the net amount of each goods, including its fuel, so it does not pay for the ingredients that it gives back.
+    /// </summary>
+    private static void AddImportCosts(SolverModel model) {
+        for (int i = 0; i < model.recipes.Count; i++) {
+            ISolverRow recipe = model.recipes[i];
+            Dictionary<IObjectWithQuality<Goods>, float> netConsumption = [];
+
+            foreach (SolverIngredient ingredient in recipe.IngredientsForSolver) {
+                netConsumption[ingredient.Goods] = netConsumption.GetValueOrDefault(ingredient.Goods) + ingredient.Amount;
+            }
+
+            foreach (SolverProduct product in recipe.ProductsForSolver) {
+                netConsumption[product.Goods] = netConsumption.GetValueOrDefault(product.Goods) - product.Amount;
+            }
+
+            if (recipe.fuel != null && paysForFuel(recipe)) {
+                netConsumption[recipe.fuel] = netConsumption.GetValueOrDefault(recipe.fuel) + recipe.parameters.fuelUsagePerSecondPerRecipe;
+            }
+
+            foreach ((IObjectWithQuality<Goods> goods, float amount) in netConsumption) {
+                if (!recipe.FindLink(goods, out IProductionLink? link) || !isConstraint(link)) {
+                    model.columnCosts[i] += Math.Max(0f, amount) * price(goods);
+                }
+                else if (link.algorithm == LinkAlgorithm.AllowOverConsumption) {
+                    // Not clamped at 0: the producers save the cost of what they make.
+                    model.columnCosts[i] += amount * price(goods);
+                }
+            }
+        }
+
+        static bool isConstraint(IProductionLink link) => link.flags.HasFlags(ProductionLink.Flags.HasProductionAndConsumption);
+
+        // A negative cost would reward imports, so a recipe that voids imported goods could run without limit. Goods that cannot be
+        // automated have an infinite cost.
+        static float price(IObjectWithQuality<Goods> goods) {
+            float cost = goods.target.Cost();
+
+            return float.IsFinite(cost) && cost > 0 ? cost : 0;
+        }
+
+        // The cost of a recipe that pays the flat price for its energy already includes the energy, so paying for its fuel would count
+        // the energy twice.
+        static bool paysForFuel(ISolverRow recipe)
+            => recipe.RecipeRow?.recipe?.target is not Recipe r || CostAnalysis.Instance.recipeCostBreakdown[r].EnergyCost <= 0;
+    }
+
+    public override async Task<string?> Solve(ProjectPage page) {
+        SolverModel model = BuildSolverModel();
+
+        if (rangeAnalysisEnabled) {
+            rangeAnalysis ??= new RangeAnalysis();
+            rangeAnalysis.Update(RangeModel.Create(model), this, page);
+        }
+        else {
+            rangeAnalysis?.Stop();
+        }
+
+        // The scenario may change on the model thread while this solve runs in the background. The base scenario has the imbalances that the
+        // analysis describes; after an edit, Update has forgotten the old ones.
+        ChestScenario? builtScenario = scenario ?? AnalysedBaseScenario();
+        solvedBase = scenario == null ? builtScenario : null;
+
+        if (builtScenario != null) {
+            // Allow the imbalances of the banner, so that the sheet shows them instead of accepting a small one within its tolerance, or
+            // describing it by other links in the diagnostics of an infeasible solve.
+            foreach (RangeImbalance imbalance in builtScenario.solveImbalances) {
+                if (FindSameLink(model.links, imbalance.link) is IProductionLink link) {
+                    model.rowAllowedImbalance[link.solverIndex] = imbalance.amount;
+                }
             }
         }
 
         await page.owner.modelThreadSwitcher.SwitchToBackground();
 
-        for (int i = 0; i < allRecipes.Count; i++) {
-            objective.SetCoefficient(vars[i], allRecipes[i].BaseCost);
+        SolverModel.Solution solution = model.Solve();
+
+        // Everything below updates the model, so it runs on the foreground thread, whether or not the solver needed the infeasibility diagnostics.
+        await page.owner.modelThreadSwitcher.SwitchToForeground();
+
+        if (!solution.hasSolution) {
+            if (solution.status == Solver.ResultStatus.INFEASIBLE) {
+                return LSs.ProductionTableNoSolutionAndNoDeadlocks;
+            }
+
+            if (solution.status == Solver.ResultStatus.ABNORMAL) {
+                return LSs.ProductionTableNumericalErrors;
+            }
+
+            return LSs.ProductionTableUnexpectedError.L(solution.status);
         }
 
-        var result = productionTableSolver.Solve();
-
-        if (result is not Solver.ResultStatus.FEASIBLE and not Solver.ResultStatus.OPTIMAL) {
-            objective.Clear();
-            var (deadlocks, splits) = GetInfeasibilityCandidates(allRecipes);
-            (Variable? positive, Variable? negative)[] slackVars = new (Variable? positive, Variable? negative)[allLinks.Count];
-
-            // Solution does not exist. Adding slack variables to find the reason
-            foreach (var link in deadlocks) {
-                // Adding negative slack to possible deadlocks (loops)
-                var constraint = constraints[link.solverIndex];
-                float cost = MathF.Abs(link.goods.target.Cost());
-                var negativeSlack = productionTableSolver.MakeNumVar(0d, double.PositiveInfinity, "negative-slack." + link.goods.QualityName());
-                constraint.SetCoefficient(negativeSlack, cost);
-                objective.SetCoefficient(negativeSlack, 1f);
-                slackVars[link.solverIndex].negative = negativeSlack;
-            }
-
-            foreach (var link in splits) {
-                // Adding positive slack to splits
-                float cost = MathF.Abs(link.goods.target.Cost());
-                var constraint = constraints[link.solverIndex];
-                var positiveSlack = productionTableSolver.MakeNumVar(0d, double.PositiveInfinity, "positive-slack." + link.goods.QualityName());
-                constraint.SetCoefficient(positiveSlack, -cost);
-                objective.SetCoefficient(positiveSlack, 1f);
-                slackVars[link.solverIndex].positive = positiveSlack;
-            }
-
-            result = productionTableSolver.Solve();
-
-            logger.Information("Solver finished with result {result}", result);
-            await page.owner.modelThreadSwitcher.SwitchToForeground();
-
-            if (result is Solver.ResultStatus.OPTIMAL or Solver.ResultStatus.FEASIBLE) {
-                List<IProductionLink> linkList = [];
-
-                for (int i = 0; i < allLinks.Count; i++) {
-                    var (posSlack, negSlack) = slackVars[i];
-
-                    if (posSlack is not null && posSlack.BasisStatus() != Solver.BasisStatus.AT_LOWER_BOUND) {
-                        linkList.Add(allLinks[i]);
-                        allLinks[i].notMatchedFlow += (float)posSlack.SolutionValue();
-                    }
-
-                    if (negSlack is not null && negSlack.BasisStatus() != Solver.BasisStatus.AT_LOWER_BOUND) {
-                        linkList.Add(allLinks[i]);
-                        allLinks[i].notMatchedFlow -= (float)negSlack.SolutionValue();
-                    }
-                }
-
-                foreach (var link in linkList) {
-                    if (link.notMatchedFlow == 0f) {
-                        continue;
-                    }
-
-                    link.flags |= ProductionLink.Flags.LinkNotMatched | ProductionLink.Flags.LinkRecursiveNotMatched;
-                    RecipeRow? ownerRecipe = link.owner.owner as RecipeRow;
-
-                    while (ownerRecipe != null) {
-                        if (link.notMatchedFlow > 0f) {
-                            ownerRecipe.parameters.warningFlags |= WarningFlags.OverproductionRequired;
-                        }
-                        else {
-                            ownerRecipe.parameters.warningFlags |= WarningFlags.DeadlockCandidate;
-                        }
-
-                        ownerRecipe = ownerRecipe.owner.owner as RecipeRow;
-                    }
-                }
-
-                foreach (var recipe in allRecipes) {
-                    FindAllRecipeLinks(recipe, linkList, linkList);
-
-                    foreach (var link in linkList) {
-                        if (link.flags.HasFlags(ProductionLink.Flags.LinkRecursiveNotMatched)) {
-                            if (link.notMatchedFlow > 0f) {
-                                recipe.parameters.warningFlags |= WarningFlags.OverproductionRequired;
-                            }
-                            else {
-                                recipe.parameters.warningFlags |= WarningFlags.DeadlockCandidate;
-                            }
-                        }
-                    }
-                }
-            }
-            else {
-                if (result == Solver.ResultStatus.INFEASIBLE) {
-                    return LSs.ProductionTableNoSolutionAndNoDeadlocks;
-                }
-
-                if (result == Solver.ResultStatus.ABNORMAL) {
-                    return LSs.ProductionTableNumericalErrors;
-                }
-
-                return LSs.ProductionTableUnexpectedError.L(result);
-            }
+        if (solution.diagnosticsRan) {
+            ApplyInfeasibilityDiagnostics(model, solution);
         }
 
-        for (int i = 0; i < allLinks.Count; i++) {
-            var link = allLinks[i];
-            var constraint = constraints[i];
+        if (builtScenario != null) {
+            // The solve allowed these imbalances (rowAllowedImbalance), so it does not report them itself.
+            ApplyScenarioImbalances(model, builtScenario);
+        }
 
-            if (constraint == null) {
-                continue;
-            }
-
-            var basisStatus = constraint.BasisStatus();
+        for (int i = 0; i < model.links.Count; i++) {
+            IProductionLink link = model.links[i];
+            Solver.BasisStatus basisStatus = solution.rowBasisStatus[i];
 
             if ((basisStatus == Solver.BasisStatus.BASIC || basisStatus == Solver.BasisStatus.FREE) && (link.notMatchedFlow != 0 || link.algorithm != LinkAlgorithm.Match)) {
                 link.flags |= ProductionLink.Flags.LinkNotMatched;
             }
-
         }
 
-        for (int i = 0; i < allRecipes.Count; i++) {
-            var recipe = allRecipes[i];
-            recipe.recipesPerSecond = vars[i].SolutionValue();
+        for (int i = 0; i < model.recipes.Count; i++) {
+            model.recipes[i].recipesPerSecond = solution.recipesPerSecond[i];
         }
 
         bool builtCountExceeded = CheckBuiltCountExceeded();
 
         CalculateFlow(null);
 
+        if (solution.diagnosticsRan) {
+            // The slack solve of the diagnostics minimized only the slack, so the recipe costs did not steer this solution. Every result of a
+            // solve that ignored the costs is unreliable, so report this error first.
+            return LSs.ProductionTableCostsIgnored;
+        }
+
         return builtCountExceeded ? LSs.ProductionTableRequiresMoreBuildings : null;
+    }
+
+    /// <summary>
+    /// Updates the links and recipe rows with the likely reason the <paramref name="model"/> had no solution without the slack variables.
+    /// </summary>
+    private static void ApplyInfeasibilityDiagnostics(SolverModel model, SolverModel.Solution solution) {
+        List<IProductionLink> allLinks = model.links;
+        List<IProductionLink> linkList = [];
+
+        for (int i = 0; i < allLinks.Count; i++) {
+            if (solution.positiveSlack[i] is double posSlack) {
+                linkList.Add(allLinks[i]);
+                allLinks[i].notMatchedFlow += (float)posSlack;
+            }
+
+            if (solution.negativeSlack[i] is double negSlack) {
+                linkList.Add(allLinks[i]);
+                allLinks[i].notMatchedFlow -= (float)negSlack;
+            }
+        }
+
+        MarkNotMatchedLinks(model, linkList);
+    }
+
+    /// <summary>
+    /// In an unbalanced scenario of the range analysis, marks the links that the analysis found unbalanced, like
+    /// <see cref="ApplyInfeasibilityDiagnostics"/> does.
+    /// </summary>
+    private static void ApplyScenarioImbalances(SolverModel model, ChestScenario scenario) {
+        List<IProductionLink> linkList = [];
+
+        foreach (RangeImbalance imbalance in scenario.imbalances) {
+            if (FindSameLink(model.links, imbalance.link) is IProductionLink link) {
+                // Added to what the infeasibility diagnostics found, if the solve needed them in addition to the allowed imbalance.
+                link.notMatchedFlow += imbalance.amount;
+                linkList.Add(link);
+            }
+        }
+
+        MarkNotMatchedLinks(model, linkList);
+    }
+
+    /// <summary>
+    /// Flags the links of <paramref name="linkList"/> with a non-zero <see cref="IProductionLink.notMatchedFlow"/> as not matched, and adds the
+    /// matching warnings to the recipes that use them and to the recipes of the nested tables that contain them.
+    /// </summary>
+    private static void MarkNotMatchedLinks(SolverModel model, List<IProductionLink> linkList) {
+        foreach (IProductionLink link in linkList) {
+            if (link.notMatchedFlow == 0f) {
+                continue;
+            }
+
+            link.flags |= ProductionLink.Flags.LinkNotMatched | ProductionLink.Flags.LinkRecursiveNotMatched;
+            RecipeRow? ownerRecipe = link.owner.owner as RecipeRow;
+
+            while (ownerRecipe != null) {
+                if (link.notMatchedFlow > 0f) {
+                    ownerRecipe.parameters.warningFlags |= WarningFlags.OverproductionRequired;
+                }
+                else {
+                    ownerRecipe.parameters.warningFlags |= WarningFlags.DeadlockCandidate;
+                }
+
+                ownerRecipe = ownerRecipe.owner.owner as RecipeRow;
+            }
+        }
+
+        foreach (ISolverRow recipe in model.recipes) {
+            FindAllRecipeLinks(recipe, linkList, linkList);
+
+            foreach (IProductionLink link in linkList) {
+                if (link.flags.HasFlags(ProductionLink.Flags.LinkRecursiveNotMatched)) {
+                    if (link.notMatchedFlow > 0f) {
+                        recipe.parameters.warningFlags |= WarningFlags.OverproductionRequired;
+                    }
+                    else {
+                        recipe.parameters.warningFlags |= WarningFlags.DeadlockCandidate;
+                    }
+                }
+            }
+        }
     }
 
     /// <summary>
@@ -734,7 +1037,7 @@ match:
         }
     }
 
-    private static (List<IProductionLink> merges, List<IProductionLink> splits) GetInfeasibilityCandidates(List<ISolverRow> recipes) {
+    internal static (List<IProductionLink> merges, List<IProductionLink> splits) GetInfeasibilityCandidates(List<ISolverRow> recipes) {
         Graph<IProductionLink> graph = new Graph<IProductionLink>();
         List<IProductionLink> sources = [];
         List<IProductionLink> targets = [];
